@@ -24,6 +24,37 @@ const webhookStatusDb = require("./src/db/queries/webhookStatus");
 
 const sseClients = new Set();
 
+// --- Throttled stats broadcast (coalesce bursts; skip when nobody is watching) ---
+let statsTimer = null;
+let statsPending = false;
+const STATS_BROADCAST_MS = 3000;
+
+async function broadcastStatsNow() {
+  if (sseClients.size === 0) return;
+  try {
+    const stats = await buildStats();
+    pushRealtimeUpdate("stats", stats);
+  } catch (e) {
+    console.error("broadcastStats failed:", e.message);
+  }
+}
+
+function scheduleStatsBroadcast() {
+  if (sseClients.size === 0) return;
+  if (statsTimer) {
+    statsPending = true;
+    return;
+  }
+  statsTimer = setTimeout(async () => {
+    statsTimer = null;
+    await broadcastStatsNow();
+    if (statsPending) {
+      statsPending = false;
+      scheduleStatsBroadcast();
+    }
+  }, STATS_BROADCAST_MS);
+}
+
 function sendJson(res, statusCode, payload) {
   res.writeHead(statusCode, { "Content-Type": "application/json; charset=utf-8" });
   res.end(JSON.stringify(payload, null, 2));
@@ -173,15 +204,13 @@ async function handleWebhook(req, res) {
     }
 
     const result = await processWebhookPayload(rawBody, req.headers["content-type"], true);
-    const stats = await buildStats();
-    pushRealtimeUpdate("stats", stats);
+    scheduleStatsBroadcast();
 
     sendJson(res, 200, {
       ok: true,
       checksumAlgorithm: checksum.algorithm,
       receivedCount: result.receivedCount,
-      received: result.received,
-      totals: stats.totals
+      received: result.received
     });
   } catch (error) {
     sendJson(res, 400, { ok: false, error: error.message });
